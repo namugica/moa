@@ -70,11 +70,25 @@ Supabase SQL Editor에서 다음을 순서대로 실행합니다.
 
 ## 영수증 인식
 
-Tesseract.js 7.0.0으로 기기 안에서 한국어/영어 글자를 읽고, 합계 표지와 날짜 규칙으로 입력값을 추정합니다. 지출 입력창을 여는 동안 인식 엔진과 한국어 모델을 미리 준비하고 페이지가 열린 동안 Worker를 재사용합니다. 사진은 영수증 영역을 찾으면 주변 배경을 잘라내고, 그림자와 옅은 열전사 글씨를 보정한 뒤 읽습니다. JPG·PNG·WebP 12MB 이하를 받습니다. 최초 준비에는 인터넷과 CDN 언어 데이터 다운로드가 필요합니다. **사진은 인식에만 사용하고 통합 장부에는 저장하지 않습니다.** 기존 공동 자금에 저장된 사진은 기존 비공개 API에서 조회합니다.
+공유 Space에서는 CLOVA OCR의 한국 영수증 전용 모델을 먼저 호출해 가게명·결제 금액·날짜 필드를 받습니다. 사진은 브라우저에서 회전 방향을 반영하고 필요하면 JPEG로 압축한 뒤 Supabase Edge Function에 전송합니다. 함수는 멤버의 Space 접근 권한을 확인하고, 비밀키를 보관한 채 CLOVA OCR에 요청합니다. OCR 응답에서 입력에 필요한 세 필드만 브라우저로 돌려줍니다. **MOA는 사진을 저장하지 않습니다.** 사진 전송 안내를 지출 입력창에 표시합니다.
 
-현재 인식은 영수증 전용 키-값 모델이 아니라 일반 OCR과 금액 규칙을 사용합니다. 합계 표지를 잘못 읽거나 흐림·원근이 심하면 저장 전에 직접 확인해야 합니다. 클라우드 영수증 전용 모델은 서버 비밀 키와 별도 서비스 설정이 필요한 방식이므로 이 정적 사이트에는 연결하지 않았습니다.
+전용 OCR을 사용할 수 없거나 금액 신뢰도가 낮으면 기존 Tesseract.js 한국어/영어 인식으로 다시 읽습니다. 로컬 fallback은 최초 사용 때 인터넷과 CDN 언어 데이터가 필요합니다. JPG·PNG·WebP·HEIC를 최대 20MB까지 선택할 수 있으며, CLOVA 전송 전 이미지는 최대 4MB JPEG/PNG로 제한합니다. 가게명·금액·날짜는 기록 전에 확인해야 합니다.
 
-금액과 날짜를 자동 입력하며 가게명은 선택 메모입니다. 합계 표지가 없는 추정 금액은 주황색으로 확인을 요청하고, 인식 실패 시 재촬영 또는 수동 입력으로 이어집니다. 같은 날짜·금액의 기록이 있으면 한 번 더 확인한 뒤 저장합니다. 사진의 원근·흔들림·글씨에 따라 인식 오류가 있을 수 있어 저장 전 확인이 필요합니다.
+### CLOVA OCR 설정
+
+1. NAVER Cloud Platform에서 CLOVA OCR의 Document 도메인을 만들고 `Receipt (KR)` 모델 사용 승인을 요청합니다. 승인이 끝나면 API Gateway를 연결하고 `/document/receipt`로 끝나는 호출 URL과 Client Secret을 준비합니다.
+   - Receipt (KR)는 유료 Document OCR 모델입니다. 현재 Basic 요금은 월 18,000원에 300건 포함, 초과분은 건당 100원이며 부가세는 별도입니다. 실제 적용 전 최신 요금과 API Gateway 요금을 확인하고 사용량에 맞는 플랜을 선택합니다.
+2. MOA Supabase 프로젝트에 비밀값을 등록합니다. 비밀값은 GitHub 저장소나 `config.mjs`에 넣지 마세요.
+
+   ```sh
+   supabase secrets set CLOVA_OCR_URL="https://<invoke-url>/document/receipt" CLOVA_OCR_SECRET="<client-secret>" --project-ref przrretbwgbdhadmmyop
+   supabase functions deploy receipt-ocr --no-verify-jwt --project-ref przrretbwgbdhadmmyop
+   ```
+
+   `--no-verify-jwt`는 초대 토큰으로 참여한 비로그인 멤버도 이용할 수 있게 합니다. 함수 내부에서 계정 JWT 또는 일회용이 아닌 Space 참여 토큰을 Supabase RPC로 검증한 다음에만 OCR을 호출합니다.
+3. GitHub Pages의 최신 파일을 불러오고 공유 Space에서 영수증을 촬영합니다. CLOVA 호출이 실패하면 자동으로 기기 내 OCR을 시도합니다.
+
+영수증 전용 모델을 만들기 전 NAVER Cloud Platform의 모델 사용 승인이 필요할 수 있습니다. 실제 OCR 결과는 사진의 초점·기울기·빛 반사와 업체 영수증 형식에 영향을 받으므로 저장 전에 금액을 확인하세요.
 
 ## 검증
 

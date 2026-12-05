@@ -1,5 +1,9 @@
+import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.mjs';
+
 let workerPromise;
 const progressListeners = new Map();
+let cloudReadyPromise;
+const cloudEndpoint = SUPABASE_URL ? `${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/receipt-ocr` : '';
 
 function notify(progress, stage) {
   for (const listener of progressListeners.keys()) {
@@ -28,7 +32,10 @@ export function receiptOCRStageName(stage) {
     'initializing api': '인식 준비 중',
     'recognizing text': '영수증 글자 읽는 중',
     'photo-preprocess': '사진 선명도 보정 중',
-    'retry-original': '원본 사진을 한 번 더 확인 중'
+    'retry-original': '원본 사진을 한 번 더 확인 중',
+    'cloud-ready': '영수증 전용 인식 준비됨',
+    'cloud-upload': '영수증 전용 AI로 읽는 중',
+    'cloud-fallback': '기기 안에서 다시 읽는 중'
   })[stage] || '영수증 인식 준비 중';
 }
 
@@ -55,9 +62,36 @@ async function getWorker() {
   return workerPromise;
 }
 
-export function prepareReceiptOCR(onProgress = () => {}) {
+function hasCloudSession(context) {
+  return Boolean(context?.tripId && (context.sessionToken || (context.account && context.accessToken)));
+}
+
+async function isCloudOCRReady(context) {
+  if (!cloudEndpoint || !SUPABASE_PUBLISHABLE_KEY || !hasCloudSession(context)) return false;
+  if (!cloudReadyPromise) {
+    cloudReadyPromise = fetch(`${cloudEndpoint}?health=1`, {
+      headers: { apikey: SUPABASE_PUBLISHABLE_KEY },
+      cache: 'no-store'
+    }).then(async response => response.ok && (await response.json()).configured === true)
+      .catch(() => false);
+  }
+  return cloudReadyPromise;
+}
+
+export async function prepareReceiptOCR(onProgress = () => {}, context = {}) {
   const detach = attachProgressListener(onProgress);
-  return getWorker().finally(detach);
+  try {
+    if (await isCloudOCRReady(context)) {
+      notify(1, 'cloud-ready');
+      // Warm the local fallback while the user frames the receipt. Do not make
+      // the fast path wait for the Tesseract bundle or Korean language data.
+      void getWorker().catch(() => {});
+      return;
+    }
+    await getWorker();
+  } finally {
+    detach();
+  }
 }
 
 function parseDate(text) {
@@ -136,6 +170,77 @@ function nextFrame() {
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
     else setTimeout(resolve, 0);
   });
+}
+
+async function toClovaImage(file) {
+  if (!['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', ''].includes(file.type)) {
+    throw new Error('Unsupported receipt image type');
+  }
+
+  let bitmap, objectUrl;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      try { bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+      catch { bitmap = await createImageBitmap(file); }
+    } else {
+      objectUrl = URL.createObjectURL(file);
+      bitmap = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error('Could not decode receipt image'));
+        image.src = objectUrl;
+      });
+    }
+    const sourceWidth = bitmap.width || bitmap.naturalWidth;
+    const sourceHeight = bitmap.height || bitmap.naturalHeight;
+    if (!sourceWidth || !sourceHeight) throw new Error('Receipt image has no dimensions');
+    const scale = Math.min(1, 4200 / Math.max(sourceWidth, sourceHeight));
+    const canvas = makeCanvas(Math.max(1, Math.round(sourceWidth * scale)), Math.max(1, Math.round(sourceHeight * scale)));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Canvas is unavailable');
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = 'high';
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.93));
+    if (!blob) throw new Error('Could not encode receipt image');
+    if (blob.size > 4 * 1024 * 1024) {
+      const smaller = makeCanvas(Math.round(canvas.width * 0.78), Math.round(canvas.height * 0.78));
+      const smallerContext = smaller.getContext('2d');
+      if (!smallerContext) throw new Error('Canvas is unavailable');
+      smallerContext.imageSmoothingEnabled = true;
+      smallerContext.imageSmoothingQuality = 'high';
+      smallerContext.drawImage(canvas, 0, 0, smaller.width, smaller.height);
+      blob = await new Promise(resolve => smaller.toBlob(resolve, 'image/jpeg', 0.86));
+      if (!blob || blob.size > 4 * 1024 * 1024) throw new Error('Receipt photo is too large to send');
+    }
+    return new File([blob], 'receipt.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function recognizeWithClova(file, context) {
+  const image = await toClovaImage(file);
+  const form = new FormData();
+  form.append('file', image, image.name || 'receipt.jpg');
+  form.append('trip_id', context.tripId);
+  form.append('account', String(Boolean(context.account)));
+  if (context.sessionToken) form.append('session_token', context.sessionToken);
+  const headers = { apikey: SUPABASE_PUBLISHABLE_KEY };
+  if (context.account && context.accessToken) headers.Authorization = `Bearer ${context.accessToken}`;
+  const response = await fetch(cloudEndpoint, {
+    method: 'POST',
+    headers,
+    body: form,
+    cache: 'no-store'
+  });
+  if (!response.ok) throw new Error(`Cloud receipt OCR failed (${response.status})`);
+  const result = await response.json();
+  if (result?.error) throw new Error('Cloud receipt OCR is unavailable');
+  return result;
 }
 
 function makeCanvas(width, height) {
@@ -271,10 +376,20 @@ async function preprocessReceiptImage(file) {
 
 let recognitionQueue = Promise.resolve();
 
-export function recognizeReceipt(file, onProgress = () => {}) {
+export function recognizeReceipt(file, onProgress = () => {}, context = {}) {
   const job = recognitionQueue.then(async () => {
     const detach = attachProgressListener(onProgress);
     try {
+      let cloud;
+      if (await isCloudOCRReady(context)) {
+        try {
+          notify(0, 'cloud-upload');
+          cloud = await recognizeWithClova(file, context);
+          if (cloud.amount && cloud.amountConfidence === 'high') return cloud;
+        } catch {
+          notify(0, 'cloud-fallback');
+        }
+      }
       const ocr = await getWorker();
       notify(0, 'photo-preprocess');
       let image = file;
@@ -282,10 +397,12 @@ export function recognizeReceipt(file, onProgress = () => {}) {
       catch { image = file; }
       const first = parseOCRResult((await ocr.recognize(image)).data);
       const shouldRetry = !first.amount || first.confidence < 32 || (first.amountConfidence === 'low' && first.confidence < 55);
-      if (!shouldRetry || image === file) return first;
-      notify(0, 'retry-original');
-      const second = parseOCRResult((await ocr.recognize(file)).data);
-      return mergeCandidates(first, second);
+      let local = first;
+      if (shouldRetry && image !== file) {
+        notify(0, 'retry-original');
+        local = mergeCandidates(first, parseOCRResult((await ocr.recognize(file)).data));
+      }
+      return cloud ? mergeCandidates(cloud, local) : local;
     } finally {
       detach();
     }

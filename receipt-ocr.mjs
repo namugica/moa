@@ -172,7 +172,7 @@ async function loadReceiptSource(file) {
   }
 }
 
-function makeBinarizedVariant(source) {
+function makeBinarizedVariant(source, mode = 'otsu') {
   const width = source.width, height = source.height;
   const variant = makeCanvas(width, height);
   const context = variant.getContext('2d', { willReadFrequently: true });
@@ -185,22 +185,24 @@ function makeBinarizedVariant(source) {
     data[i] = data[i + 1] = data[i + 2] = gray;
     histogram[gray]++;
   }
-  let threshold = 0;
-  const total = width * height;
-  let sum = 0;
-  for (let value = 0; value < 256; value++) sum += value * histogram[value];
-  let backgroundWeight = 0, backgroundSum = 0, bestVariance = -1;
-  for (let value = 0; value < 256; value++) {
-    backgroundWeight += histogram[value];
-    if (!backgroundWeight) continue;
-    const foregroundWeight = total - backgroundWeight;
-    if (!foregroundWeight) break;
-    backgroundSum += value * histogram[value];
-    const meansDifference = backgroundSum / backgroundWeight - (sum - backgroundSum) / foregroundWeight;
-    const variance = backgroundWeight * foregroundWeight * meansDifference * meansDifference;
-    if (variance > bestVariance) { bestVariance = variance; threshold = value; }
+  let threshold = mode === 'high-contrast' ? 190 : 0;
+  if (mode === 'otsu') {
+    const total = width * height;
+    let sum = 0;
+    for (let value = 0; value < 256; value++) sum += value * histogram[value];
+    let backgroundWeight = 0, backgroundSum = 0, bestVariance = -1;
+    for (let value = 0; value < 256; value++) {
+      backgroundWeight += histogram[value];
+      if (!backgroundWeight) continue;
+      const foregroundWeight = total - backgroundWeight;
+      if (!foregroundWeight) break;
+      backgroundSum += value * histogram[value];
+      const meansDifference = backgroundSum / backgroundWeight - (sum - backgroundSum) / foregroundWeight;
+      const variance = backgroundWeight * foregroundWeight * meansDifference * meansDifference;
+      if (variance > bestVariance) { bestVariance = variance; threshold = value; }
+    }
+    threshold = Math.max(105, Math.min(220, threshold));
   }
-  threshold = Math.max(105, Math.min(220, threshold));
   for (let i = 0; i < data.length; i += 4) {
     const value = data[i] < threshold ? 0 : 255;
     data[i] = data[i + 1] = data[i + 2] = value;
@@ -338,6 +340,10 @@ export function recognizeReceipt(file, onProgress = () => {}) {
       if (image !== file && needsAnotherPass(candidates[0])) {
         notify(0, 'photo-preprocess');
         candidates.push(parseOCRResult((await ocr.recognize(makeBinarizedVariant(image))).data));
+      }
+      if (image !== file && needsAnotherPass(candidates.reduce(mergeCandidates))) {
+        notify(0, 'photo-preprocess');
+        candidates.push(parseOCRResult((await ocr.recognize(makeBinarizedVariant(image, 'high-contrast'))).data));
       }
       if (image !== file && needsAnotherPass(candidates.reduce(mergeCandidates))) {
         notify(0, 'retry-original');

@@ -145,6 +145,70 @@ function makeCanvas(width, height) {
   return canvas;
 }
 
+async function loadReceiptSource(file) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      return { source: bitmap, cleanup: () => bitmap.close?.() };
+    } catch {}
+    try {
+      const bitmap = await createImageBitmap(file);
+      return { source: bitmap, cleanup: () => bitmap.close?.() };
+    } catch {}
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = await new Promise((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error('Could not read receipt image'));
+      element.src = objectUrl;
+    });
+    return { source: image, cleanup: () => URL.revokeObjectURL(objectUrl) };
+  } catch (error) {
+    URL.revokeObjectURL(objectUrl);
+    throw error;
+  }
+}
+
+function makeBinarizedVariant(source) {
+  const width = source.width, height = source.height;
+  const variant = makeCanvas(width, height);
+  const context = variant.getContext('2d', { willReadFrequently: true });
+  if (!context) return source;
+  context.drawImage(source, 0, 0);
+  const frame = context.getImageData(0, 0, width, height), data = frame.data;
+  const histogram = new Uint32Array(256);
+  for (let i = 0; i < data.length; i += 4) {
+    const gray = Math.round(data[i] * .299 + data[i + 1] * .587 + data[i + 2] * .114);
+    data[i] = data[i + 1] = data[i + 2] = gray;
+    histogram[gray]++;
+  }
+  let threshold = 0;
+  const total = width * height;
+  let sum = 0;
+  for (let value = 0; value < 256; value++) sum += value * histogram[value];
+  let backgroundWeight = 0, backgroundSum = 0, bestVariance = -1;
+  for (let value = 0; value < 256; value++) {
+    backgroundWeight += histogram[value];
+    if (!backgroundWeight) continue;
+    const foregroundWeight = total - backgroundWeight;
+    if (!foregroundWeight) break;
+    backgroundSum += value * histogram[value];
+    const meansDifference = backgroundSum / backgroundWeight - (sum - backgroundSum) / foregroundWeight;
+    const variance = backgroundWeight * foregroundWeight * meansDifference * meansDifference;
+    if (variance > bestVariance) { bestVariance = variance; threshold = value; }
+  }
+  threshold = Math.max(105, Math.min(220, threshold));
+  for (let i = 0; i < data.length; i += 4) {
+    const value = data[i] < threshold ? 0 : 255;
+    data[i] = data[i + 1] = data[i + 2] = value;
+  }
+  context.putImageData(frame, 0, 0);
+  return variant;
+}
+
 function findReceiptCrop(source, sourceWidth, sourceHeight) {
   const previewScale = Math.min(1, 720 / Math.max(sourceWidth, sourceHeight));
   const width = Math.max(1, Math.round(sourceWidth * previewScale));
@@ -190,20 +254,10 @@ function findReceiptCrop(source, sourceWidth, sourceHeight) {
 }
 
 async function preprocessReceiptImage(file) {
-  let bitmap, objectUrl;
+  let loaded;
   try {
-    if (typeof createImageBitmap === 'function') {
-      try { bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
-      catch { bitmap = await createImageBitmap(file); }
-    } else {
-      objectUrl = URL.createObjectURL(file);
-      bitmap = await new Promise((resolve, reject) => {
-        const image = new Image();
-        image.onload = () => resolve(image);
-        image.onerror = () => reject(new Error('Could not read receipt image'));
-        image.src = objectUrl;
-      });
-    }
+    loaded = await loadReceiptSource(file);
+    const bitmap = loaded.source;
     const sourceWidth = bitmap.width || bitmap.naturalWidth;
     const sourceHeight = bitmap.height || bitmap.naturalHeight;
     if (!sourceWidth || !sourceHeight) throw new Error('Receipt image has no dimensions');
@@ -255,7 +309,7 @@ async function preprocessReceiptImage(file) {
         const normalized = Math.max(0, Math.min(255, 255 - Math.max(0, localBackground - gray) * 2.25));
         data[offset] = data[offset + 1] = data[offset + 2] = normalized;
       }
-      if (y && y % 64 === 0) {
+      if (y && y % 128 === 0) {
         notify(y / height, 'photo-preprocess');
         await nextFrame();
       }
@@ -264,8 +318,7 @@ async function preprocessReceiptImage(file) {
     notify(1, 'photo-preprocess');
     return canvas;
   } finally {
-    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
-    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    loaded?.cleanup();
   }
 }
 
@@ -280,12 +333,17 @@ export function recognizeReceipt(file, onProgress = () => {}) {
       let image = file;
       try { image = await preprocessReceiptImage(file); }
       catch { image = file; }
-      const first = parseOCRResult((await ocr.recognize(image)).data);
-      const shouldRetry = !first.amount || first.confidence < 32 || (first.amountConfidence === 'low' && first.confidence < 55);
-      if (!shouldRetry || image === file) return first;
-      notify(0, 'retry-original');
-      const second = parseOCRResult((await ocr.recognize(file)).data);
-      return mergeCandidates(first, second);
+      const candidates = [parseOCRResult((await ocr.recognize(image)).data)];
+      const needsAnotherPass = result => !result.amount || result.confidence < 30 || (result.amountConfidence === 'low' && result.confidence < 65);
+      if (image !== file && needsAnotherPass(candidates[0])) {
+        notify(0, 'photo-preprocess');
+        candidates.push(parseOCRResult((await ocr.recognize(makeBinarizedVariant(image))).data));
+      }
+      if (image !== file && needsAnotherPass(candidates.reduce(mergeCandidates))) {
+        notify(0, 'retry-original');
+        candidates.push(parseOCRResult((await ocr.recognize(file)).data));
+      }
+      return candidates.reduce(mergeCandidates);
     } finally {
       detach();
     }

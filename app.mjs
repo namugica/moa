@@ -1,4 +1,4 @@
-import { mountFinance } from './finance.mjs?v=20261118-ocrfast';
+import { mountFinance } from './finance.mjs?v=20261209-fundui';
 import { prepareReceiptOCR, recognizeReceipt, receiptOCRStageName } from './receipt-ocr.mjs?v=20261206-localocr';
 import { STATUS, uid, amount, splitExpense, balances, totalCost, newTrip, settlementPlan, settlementProgress, FUND_ID, fundBalance } from './model.mjs?v=20261118-ledger';
 import { auth } from './account.mjs';
